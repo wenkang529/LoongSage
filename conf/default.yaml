@@ -366,6 +366,12 @@ trainer:
   # runs backward. Use for rollout-only / inference-only runs to avoid the (large)
   # gradient buffer allocation. Must be false for any run that trains.
   forward_only: false
+  # Experimental rollout-driven EPLB: permute each MoE layer's experts onto EP
+  # ranks from this batch's recorded rollout routing before forward/train.
+  enable_eplb: false
+  # Instrument per-rank per-layer MoE token counts during forward (offline analysis).
+  eplb_log_load: false
+  eplb_load_log_dir: "./eplb_load_logs"
   temperature: 1.0
   mini_batch_size: 64    # num_prompts_per_step x num_trajectories_per_prompt / mini_batch_size = num_mini_batch
   micro_batch_size: 8

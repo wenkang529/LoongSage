@@ -254,8 +254,32 @@ def setup_routing_replay(config: DictConfig, batch: dict, model_chunk: torch.nn.
 
     packed_experts = prepare_routing_replay_data(rollout_routed_experts, model_config)
 
+    # EPLB: replay expert ids are logical; remap through the active layout so
+    # physical slots match the permuted router rows / expert weights.
+    from coda.backends.megatron import eplb as _eplb
+
+    active_mapping = _eplb.get_active_mapping()
+
     routers = collect_replay_routers(model_chunk)
     assert routers, "Routing replay is enabled but no live RouterReplay was found in the model chunk"
+    columns = {
+        layer_id if physical_to_logical is None else physical_to_logical[layer_id]: layer_id
+        for layer_id in routers
+    }
+    if active_mapping is not None:
+        # One gather for all layers + this micro-batch; doing it per layer on CUDA
+        # cost more than the balanced MoE saved on large batches.
+        num_layer_dim = packed_experts.size(1)
+        num_experts = model_config.num_moe_experts
+        device = packed_experts.device
+        lut = torch.arange(num_experts, dtype=packed_experts.dtype, device=device).repeat(num_layer_dim, 1)
+        for column, layer_id in columns.items():
+            if layer_id in active_mapping:
+                lut[column] = active_mapping[layer_id].to(device=device, dtype=packed_experts.dtype)
+        offsets = (
+            torch.arange(num_layer_dim, dtype=packed_experts.dtype, device=device) * num_experts
+        ).view(1, num_layer_dim, 1)
+        packed_experts = lut.reshape(-1)[packed_experts + offsets]
     for layer_id, router_replay in routers.items():
         # GPTModel: index by physical layer id. HybridModel: remap to the logical MoE index the
         # rollout used, since only the `E` physical layers carry a router.

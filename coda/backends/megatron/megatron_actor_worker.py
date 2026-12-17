@@ -15,6 +15,7 @@ from megatron.core import parallel_state
 from coda.transfer_mesh import ChannelMeta, create_sender_channel
 
 from coda.backends.megatron.megatron_train_worker import MegatronTrainWorker
+from coda.backends.megatron import eplb as _eplb
 from coda.backends.megatron.checkpoint import async_calls, load_model_weights
 from coda.utils.tensor_backuper import TensorBackuper
 from coda.utils.memory_utils import print_memory, clear_memory
@@ -133,6 +134,15 @@ class MegatronActorWorker(MegatronTrainWorker):
             )
 
         self._active_model_tag = "actor"
+        self._eplb_perm: dict[int, torch.Tensor] | None = None
+        # EPLB: optional per-rank per-layer MoE token-count monitor (forward-only analysis).
+        if config.trainer.eplb_log_load:
+            _eplb.install_monitor(self.model)
+        if config.trainer.enable_eplb:
+            logger.info(
+                f"[Rank {self.rank}] EPLB enabled (ep_size="
+                f"{parallel_state.get_expert_model_parallel_world_size()})"
+            )
 
         # Step 10: set up the frozen reference model for ref-KL (weight hot-swap).
         self._setup_ref_model()
@@ -271,6 +281,11 @@ class MegatronActorWorker(MegatronTrainWorker):
         async_calls.maybe_finalize_async_calls()
         rollout_data = get_rollout_data(rollout_data_ref)
 
+        if self.config.trainer.enable_eplb:
+            self._apply_eplb(rollout_data)
+        if self.config.trainer.eplb_log_load:
+            _eplb.reset_monitor()
+
         # Determine OPD mode
         opd_enabled = self.config.opd.enable
         gkd_ratio = self.config.opd.gkd_ratio if opd_enabled else 0.0
@@ -310,6 +325,11 @@ class MegatronActorWorker(MegatronTrainWorker):
         if self._forward_only:
             # No optimizer: report the forward-side metrics (IS/k3, adv, ...) only.
             self._track_metrics(step, rollout_data, {})
+            if self.config.trainer.eplb_log_load:
+                _eplb.flush_monitor(
+                    self.rank, step, self.config.trainer.eplb_load_log_dir,
+                    meta={"eplb": bool(self.config.trainer.enable_eplb)},
+                )
             return
 
         # Train
@@ -432,6 +452,71 @@ class MegatronActorWorker(MegatronTrainWorker):
         clear_memory()
         print_memory("after send huggingface weights")
 
+
+    @torch.no_grad()
+    def _apply_eplb(self, rollout_data: RolloutBatch) -> None:
+        """Rebalance expert placement for this rollout batch (rollout-driven EPLB)."""
+        if not self.config.trainer.enable_eplb:
+            return
+        routed_experts = rollout_data.get("rollout_routed_experts")
+        if not routed_experts:
+            logger.warning(f"[Rank {self.rank}] EPLB: no routed experts in batch, skipping")
+            return
+        from megatron.core.utils import get_model_config
+
+        model_config = get_model_config(self.model[0])
+        num_layers = model_config.num_layers
+        num_experts = model_config.num_moe_experts
+        topk = model_config.moe_router_topk
+        ep_size = parallel_state.get_expert_model_parallel_world_size()
+
+        # Aggregate across the DP group (each DP rank holds a different shard).
+        dp_group = parallel_state.get_data_parallel_group(with_context_parallel=True)
+        count_device = torch.cuda.current_device() if torch.cuda.is_available() else None
+        if dp_group is not None and torch.distributed.get_world_size(dp_group) > 1:
+            counts = _eplb.count_expert_load(
+                routed_experts, num_layers, num_experts, topk, device=count_device
+            )
+            counts_cuda = counts.to(device=count_device, dtype=torch.float32)
+            torch.distributed.all_reduce(counts_cuda, group=dp_group)
+            counts = counts_cuda.to(dtype=torch.long).cpu()
+        elif torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+            # DP=1: every rank holds the same full batch. Count on rank 0 only and
+            # broadcast; all ranks counting a 2.5M-token batch adds ~3s/step.
+            if torch.distributed.get_rank() == 0:
+                counts = _eplb.count_expert_load(
+                    routed_experts, num_layers, num_experts, topk, device=count_device
+                )
+            else:
+                counts = torch.empty(num_layers, num_experts, dtype=torch.long)
+            counts_cuda = counts.to(device=count_device, dtype=torch.long)
+            torch.distributed.broadcast(counts_cuda, src=0)
+            counts = counts_cuda.cpu()
+        else:
+            counts = _eplb.count_expert_load(
+                routed_experts, num_layers, num_experts, topk, device=count_device
+            )
+        target = _eplb.build_layer_mappings(counts, ep_size)
+
+        old = self._eplb_perm
+        if old is None:
+            old = {layer: torch.arange(num_experts) for layer in target}
+        delta = {layer: _eplb.compute_delta(old[layer], target[layer]) for layer in target}
+        ep_rank = parallel_state.get_expert_model_parallel_rank()
+        changed = _eplb.apply_permutation_to_model(
+            self.model, delta, ep_rank, ep_size, parallel_state.get_expert_model_parallel_group()
+        )
+        # forward-only keeps the GPU->CPU parameter snapshot as its offloader; refresh it
+        # so the next onload sees the permuted weights, not the pre-EPLB snapshot.
+        if changed and self._forward_only and getattr(self, "_weights_backuper", None) is not None:
+            self._weights_backuper.backup(self._active_model_tag)
+        self._eplb_perm = target
+        _eplb.set_active_mapping(target)
+        ratios = _eplb.layer_load_ratios(counts, ep_size)
+        logger.info(
+            f"[Rank {self.rank}] EPLB applied: base max/mean mean={sum(ratios)/len(ratios):.3f} "
+            f"max={max(ratios):.3f}"
+        )
 
     @time_tracker("compute_log_probs")
     def _compute_log_probs(
